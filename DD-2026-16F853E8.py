@@ -1604,8 +1604,13 @@ class SkyFleetController:
                 if d["crashed"] or d["id"] in used_drones:
                     continue
                 if d["cargo"]:
-                    if tick >= act_t and distance(d["x"], d["y"], rz["x"], rz["y"]) <= float(d["sensor_radius"]) + 70.0:
-                        pass
+                    # Allow loaded SCOUT/RUNNER to sweep active/imminent recon zones en route
+                    if d["drone_class"] in ("SCOUT", "RUNNER") and tick + 6 >= act_t:
+                        sr_chk = float(d["sensor_radius"])
+                        if distance(d["x"], d["y"], rz["x"], rz["y"]) <= sr_chk + 110.0:
+                            pass
+                        else:
+                            continue
                     else:
                         continue
                 nfzs_d = self._effective_nfzs_for_speed(state, float(d["max_speed"]))
@@ -1626,8 +1631,9 @@ class SkyFleetController:
                     continue
 
                 class_bonus = -18.0 if d["drone_class"] == "SCOUT" else (0.0 if d["drone_class"] == "RUNNER" else 20.0)
+                enroute_bonus = -12.0 if d["cargo"] else 0.0
                 hyst_bonus = -8.0 if d["id"] == prev_did else 0.0
-                cost = lt + class_bonus + hyst_bonus
+                cost = lt + class_bonus + enroute_bonus + hyst_bonus
                 candidates.append((cost, d["id"], d))
 
             if candidates:
@@ -2197,6 +2203,34 @@ class SkyFleetController:
                             }
                         )
 
+            # First-class bulk relay candidate for docked HEAVY/RUNNER drones
+            if dh is not None and d_class in ("HEAVY", "RUNNER") and bat >= 0.55 * float(drone["max_battery"]):
+                rly = self._find_relay_batch(
+                    drone, dh["id"], avail_by_hub.get(dh["id"], []), cur_reserved,
+                    state, hubs_by_id, wx, wy, storms, nfzs_d,
+                )
+                if rly is not None and len(rly["order_ids"]) >= 2:
+                    est_rly_pts = 0.0
+                    for oid_r in rly["order_ids"]:
+                        o_r = orders_by_id.get(oid_r)
+                        if o_r:
+                            pw_r = PRIORITY_WEIGHTS.get(o_r["priority"], 1.0)
+                            est_rly_pts += 0.35 * (450.0 + 250.0) * (float(o_r["base_reward"]) * pw_r / max(3500.0, est_total_val))
+                    opp_r = 0.155 if d_class == "RUNNER" else 0.128
+                    rly_sc = est_rly_pts - opp_r * (rly["shuttle_t"] + 2)
+                    if rly_sc > 0.1:
+                        cands.append(
+                            {
+                                "hub_id": dh["id"],
+                                "order_ids": list(rly["order_ids"]),
+                                "score": rly_sc,
+                                "points": est_rly_pts,
+                                "charge_ticks": 0,
+                                "req_bat": rly["shuttle_b"] + 10.0,
+                                "relay_target": rly["target_hub"],
+                            }
+                        )
+
             cands.sort(key=lambda c: (-c["score"], c["hub_id"], c["order_ids"][0]))
             return cands
 
@@ -2519,6 +2553,17 @@ class SkyFleetController:
                     emit_shielded_move(tx, ty, snx, sny, sdr, "nfz_hold")
                     continue
 
+                # En-route loaded recon interception: if assigned an active unscanned zone within safe bend
+                if did in recon_by_drone and d_class in ("SCOUT", "RUNNER"):
+                    rz_en = recon_by_drone[did]
+                    if tick + 1 >= int(rz_en["active_tick"]) and distance(sx, sy, rz_en["x"], rz_en["y"]) > float(d["sensor_radius"]) - 2.0:
+                        rem_dl = int(target_o["deadline_tick"]) - tick
+                        d_to_o = distance(sx, sy, target_o["x"], target_o["y"])
+                        eta_o = math.ceil(max(0.0, d_to_o - DELIVERY_RIM) / max(15.0, float(d["max_speed"])))
+                        if rem_dl >= eta_o + 4:
+                            rim_en = max(10.0, float(d["sensor_radius"]) - 3.0)
+                            safe_pt = _point_to_rim(sx, sy, rz_en["x"], rz_en["y"], rim_en)
+
                 tx, ty, sim_nx, sim_ny, sim_dr = self._compute_safe_move(
                     d, safe_pt[0], safe_pt[1], state, active_nfzs, avoid_nfzs, storms
                 )
@@ -2623,6 +2668,26 @@ class SkyFleetController:
             # ---- D. DISPATCHED ASSIGNMENT OR EXISTING PICKUP PLAN ----
             assigned = drone_assignments.get(did)
             if assigned is not None:
+                if assigned.get("relay_target") and dh is not None and dh["id"] == assigned["hub_id"]:
+                    load_ids_r = [
+                        oid for oid in assigned["order_ids"]
+                        if oid not in claimed_loads and oid in orders_by_id and orders_by_id[oid]["status"] == "AVAILABLE"
+                    ]
+                    if len(load_ids_r) >= 2:
+                        for oid in load_ids_r:
+                            claimed_loads.add(oid)
+                            reserved_orders.add(oid)
+                        self.plans[did] = {
+                            "mode": "RELAY",
+                            "target_hub": assigned["relay_target"],
+                            "order_ids": load_ids_r,
+                            "created_tick": tick,
+                        }
+                        actions.append({
+                            "type": "LOAD", "drone_id": did, "hub_id": dh["id"],
+                            "order_ids": load_ids_r, "debug_label": f"rly_ld_{assigned['relay_target']}",
+                        })
+                        continue
                 if assigned["charge_ticks"] > 2 and dh is not None and dh["id"] == assigned["hub_id"]:
                     if dh.get("power_status") != "OUTAGE" and bat < max_bat - 1.0:
                         self._reserve_pad_slots(pad_calendar, dh["id"], 0, assigned["charge_ticks"])
