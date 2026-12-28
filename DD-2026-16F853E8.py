@@ -241,6 +241,8 @@ class SkyFleetController:
         self._tl_tick: int = -1
         self._wind_tl: List[Tuple[float, float]] = []
         self._storms_tl: List[List[Dict[str, Any]]] = []
+        self._cur_pad_calendar: Optional[Dict[str, List[int]]] = None
+        self._class_opp_scale: Dict[str, float] = {}
 
         # Live score & efficiency telemetry
         self.seen_order_ids: Set[str] = set()
@@ -1364,7 +1366,16 @@ class SkyFleetController:
                 rh = hubs_by_id[ret_hid]
                 if rh.get("power_status") != "OUTAGE":
                     cont_bonus += 0.20
-                if pad_slack_by_hub and pad_slack_by_hub.get(ret_hid, 0) > 0:
+                if self._cur_pad_calendar is not None:
+                    w_ret = self._expected_pad_wait(
+                        self._cur_pad_calendar,
+                        ret_hid,
+                        max(1, int(rh["charge_pads"])),
+                        max(0, cur_t + ret_t - self._tl_tick),
+                        4,
+                    )
+                    cont_bonus -= min(0.80, 0.18 * w_ret)
+                elif pad_slack_by_hub and pad_slack_by_hub.get(ret_hid, 0) > 0:
                     cont_bonus += 0.15
                 if avail_by_hub and avail_by_hub.get(ret_hid):
                     cont_bonus += min(0.45, 0.06 * len(avail_by_hub[ret_hid]))
@@ -1377,9 +1388,7 @@ class SkyFleetController:
                 chg_term = 0.0 if is_endgame else (lam_chg * max(0.0, bat_used) / CHARGE_RATE_PER_TICK)
                 metric = (d_score + cont_bonus) / max(8.0, float(total_ticks) + chg_term)
             else:
-                opp_rate = 0.175 if d_class == "SCOUT" else (0.155 if d_class == "RUNNER" else 0.128)
-                if is_endgame:
-                    opp_rate *= 0.55
+                opp_rate = (0.175 if d_class == "SCOUT" else (0.155 if d_class == "RUNNER" else 0.128)) * self._class_opp_scale.get(d_class, 1.0)
                 metric = d_score + cont_bonus - opp_rate * total_ticks - 0.015 * bat_used
 
             return {
@@ -1936,6 +1945,20 @@ class SkyFleetController:
         pad_ratio_live = alive_drones / max(1.0, float(online_pads))
         lam_chg = max(0.35, min(0.85, 0.25 + 0.18 * pad_ratio_live))
         pad_slack_by_hub = {hid: int(h["charge_pads"]) for hid, h in hubs_by_id.items() if h.get("power_status") != "OUTAGE"}
+        # Dynamic class-busy opportunity cost scaling + smooth endgame taper
+        busy_frac_cls: Dict[str, float] = {}
+        for cls_k in ("SCOUT", "RUNNER", "HEAVY"):
+            grp = [d0 for d0 in drones if not d0["crashed"] and d0["drone_class"] == cls_k]
+            if grp:
+                busy_cnt = sum(
+                    1 for d0 in grp
+                    if d0["cargo"] or all(distance(d0["x"], d0["y"], h0["x"], h0["y"]) > HUB_DOCK_RADIUS for h0 in hubs_by_id.values())
+                )
+                busy_frac_cls[cls_k] = busy_cnt / len(grp)
+            else:
+                busy_frac_cls[cls_k] = 0.5
+        end_opp_taper = max(0.45, min(1.0, (self.max_ticks - 1 - tick) / 35.0))
+        self._class_opp_scale = {c_k: (0.55 + 0.45 * busy_frac_cls[c_k]) * end_opp_taper for c_k in busy_frac_cls}
 
         avail_by_hub: Dict[str, List[Dict[str, Any]]] = {hid: [] for hid in hubs_by_id}
         for o in available_orders:
@@ -1946,6 +1969,7 @@ class SkyFleetController:
 
         # 30-tick Gantt charging pad reservation calendar per hub
         pad_calendar: Dict[str, List[int]] = {hid: [0] * 30 for hid in hubs_by_id}
+        self._cur_pad_calendar = pad_calendar
         for d in drones:
             if d["crashed"]:
                 continue
@@ -2188,9 +2212,7 @@ class SkyFleetController:
                             if score <= 0.0:
                                 continue
                         else:
-                            opp_rate = 0.175 if d_class == "SCOUT" else (0.155 if d_class == "RUNNER" else 0.128)
-                            if is_endgame:
-                                opp_rate *= 0.55
+                            opp_rate = (0.175 if d_class == "SCOUT" else (0.155 if d_class == "RUNNER" else 0.128)) * self._class_opp_scale.get(d_class, 1.0)
                             score = (ev["points"] * heavy_bonus) - opp_rate * eff_ticks - 0.015 * tot_bat
                             if score <= 0.0:
                                 continue
