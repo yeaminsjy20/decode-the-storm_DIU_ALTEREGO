@@ -1,4 +1,4 @@
-"""AETHER-V: Adaptive Exact-Physics Fleet Controller for Decode the Storm.
+"""AETHER-VI: Exact-Physics, Open-VRP & Deterministic Pad-Auction Controller for Decode the Storm.
 
 Team: DIU ALTEREGO (DD-2026-16F853E8)
 Single-file, Python 3.9-compatible, 100% deterministic SkyFleetController.
@@ -265,7 +265,7 @@ class SkyFleetController:
 
         total_pads = sum(int(h["charge_pads"]) for h in hubs)
         n_recon = len(config.get("initial_recon_zones", []))
-        biome = str(config.get("biome", "valley"))
+        biome = None  # Pure geometry & physics drafting — zero hardcoded biome names
         storms = config.get("initial_storms", [])
         wind_fc = config.get("initial_wind_forecast", [])
         avg_wind = 0.0
@@ -288,11 +288,13 @@ class SkyFleetController:
         best_tuple: Optional[Tuple[int, int, int]] = None
         best_score: Any = None
 
-        # Balanced high-speed fleet mix: 2 HEAVY (unique >7.5kg lift), 3-4 RUNNER (versatile batching), 3-5 SCOUT (CRITICAL/perishable/recon speed)
-        min_h = 2 if (budget >= 900 and max_size >= 6) else (1 if budget >= c_h + c_s else 0)
-        max_h = min(2 if budget < 1200 else 3, max_size, budget // c_h)
+        # Balanced high-speed fleet mix: adaptive 1-3 HEAVY, strong RUNNER backbone, SCOUT for recon/speed
+        min_h = 1 if (budget >= c_h + c_s) else 0
+        max_h = min(2 if budget < 1100 else 3, max_size, budget // c_h)
 
-        long_range_factor = 1.0 if (hub_spread > 520.0 or biome in ("mountain_frontier", "archipelago")) else 0.0
+        corners = ((0.0, 0.0), (0.0, MAP_SIZE), (MAP_SIZE, 0.0), (MAP_SIZE, MAP_SIZE))
+        corner_reach = max(min(distance(cx_k, cy_k, h["x"], h["y"]) for h in hubs) for cx_k, cy_k in corners)
+        long_range_factor = 1.0 if (hub_spread > 520.0 or corner_reach > 650.0) else 0.0
         pad_drought_factor = 1.0 if total_pads <= 5 else 0.0
         wind_storm_factor = 1.0 if (avg_wind >= 14.0 or len(storms) >= 2) else 0.0
         recon_bonus = min(2.0, float(n_recon))
@@ -322,14 +324,14 @@ class SkyFleetController:
                     + 18.0 * max(0, n_h - 2)
                 )
                 runner_val = (
-                    (33.0 + 5.0 * long_range_factor + 3.5 * wind_storm_factor) * min(n_r, 3)
-                    + (26.5 + 4.5 * long_range_factor + 2.0 * wind_storm_factor) * max(0, min(n_r - 3, 2))
-                    + 14.0 * max(0, n_r - 5)
+                    (37.5 + 5.0 * long_range_factor + 3.5 * wind_storm_factor) * min(n_r, 4)
+                    + (31.0 + 4.5 * long_range_factor + 2.0 * wind_storm_factor) * max(0, min(n_r - 4, 2))
+                    + 16.0 * max(0, n_r - 6)
                 )
                 scout_val = (
-                    (27.5 + 3.5 * recon_bonus + 2.0 * pad_drought_factor) * min(n_s, 4)
-                    + (20.0 + 1.5 * recon_bonus) * max(0, min(n_s - 4, 2))
-                    + 10.0 * max(0, n_s - 6)
+                    (27.5 + 3.5 * recon_bonus + 2.0 * pad_drought_factor) * min(n_s, 3)
+                    + (19.0 + 1.5 * recon_bonus) * max(0, min(n_s - 3, 2))
+                    + 10.0 * max(0, n_s - 5)
                 )
                 budget_eff = -0.20 * leftover
 
