@@ -1,0 +1,485 @@
+{
+  "label": "BASELINE (bot.py)",
+  "bot_path": "C:\\Users\\User\\OneDrive\\Desktop\\DD_FINAL\\decode-the-storm_DIU_ALTEREGO\\bot.py",
+  "public": {
+    "aggregate": {
+      "final_score": 151.51,
+      "avg_score": 173.49,
+      "min_score": 100.22
+    },
+    "scenarios": [
+      {
+        "scenario_id": "pub_01_valley_ops",
+        "scenario_name": "Valley Ops",
+        "total_score": 200.95,
+        "components": {
+          "delivery_value": 99.05,
+          "ontime_sla": 49.75,
+          "energy_efficiency": 48.49,
+          "fleet_safety": 0.0,
+          "early_bonus": 3.66
+        },
+        "stats": {
+          "spawned_orders": 145,
+          "total_orders": 145,
+          "delivered_orders": 28,
+          "ontime_orders": 22,
+          "late_orders": 6,
+          "crashed_drones": 9,
+          "nfz_violations": 0,
+          "invalid_actions": 0,
+          "useful_work": 38779.96,
+          "total_battery_used": 1603.38,
+          "efficiency_raw": 24.19,
+          "coverage_factor": 0.6437,
+          "recon_scanned": 0,
+          "recon_total": 0,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 4,
+          "RUNNER": 3,
+          "HEAVY": 2,
+          "total_cost": 950,
+          "budget": 1000,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.01,
+        "max_tick_ms": 0.042,
+        "errors_sample": []
+      },
+      {
+        "scenario_id": "pub_02_gale_corridor",
+        "scenario_name": "Gale Corridor",
+        "total_score": 176.9,
+        "components": {
+          "delivery_value": 89.19,
+          "ontime_sla": 43.44,
+          "energy_efficiency": 40.46,
+          "fleet_safety": 0.0,
+          "early_bonus": 3.81
+        },
+        "stats": {
+          "spawned_orders": 155,
+          "total_orders": 155,
+          "delivered_orders": 26,
+          "ontime_orders": 20,
+          "late_orders": 6,
+          "crashed_drones": 8,
+          "nfz_violations": 0,
+          "invalid_actions": 0,
+          "useful_work": 38174.88,
+          "total_battery_used": 1691.85,
+          "efficiency_raw": 22.56,
+          "coverage_factor": 0.5591,
+          "recon_scanned": 1,
+          "recon_total": 1,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 3,
+          "RUNNER": 3,
+          "HEAVY": 3,
+          "total_cost": 1020,
+          "budget": 1050,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.013,
+        "max_tick_ms": 0.083,
+        "errors_sample": []
+      },
+      {
+        "scenario_id": "pub_03_cold_chain_surge",
+        "scenario_name": "Cold Chain Surge",
+        "total_score": 215.88,
+        "components": {
+          "delivery_value": 102.47,
+          "ontime_sla": 42.65,
+          "energy_efficiency": 65.81,
+          "fleet_safety": 0.0,
+          "early_bonus": 4.95
+        },
+        "stats": {
+          "spawned_orders": 160,
+          "total_orders": 160,
+          "delivered_orders": 38,
+          "ontime_orders": 26,
+          "late_orders": 12,
+          "crashed_drones": 9,
+          "nfz_violations": 0,
+          "invalid_actions": 0,
+          "useful_work": 51278.49,
+          "total_battery_used": 1771.21,
+          "efficiency_raw": 28.95,
+          "coverage_factor": 0.7917,
+          "recon_scanned": 1,
+          "recon_total": 1,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 4,
+          "RUNNER": 3,
+          "HEAVY": 2,
+          "total_cost": 950,
+          "budget": 1000,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.01,
+        "max_tick_ms": 0.034,
+        "errors_sample": []
+      },
+      {
+        "scenario_id": "pub_04_frontier_relay",
+        "scenario_name": "Frontier Relay",
+        "total_score": 100.22,
+        "components": {
+          "delivery_value": 52.09,
+          "ontime_sla": 22.33,
+          "energy_efficiency": 25.17,
+          "fleet_safety": 0.0,
+          "early_bonus": 0.63
+        },
+        "stats": {
+          "spawned_orders": 145,
+          "total_orders": 145,
+          "delivered_orders": 15,
+          "ontime_orders": 10,
+          "late_orders": 5,
+          "crashed_drones": 10,
+          "nfz_violations": 0,
+          "invalid_actions": 0,
+          "useful_work": 34918.52,
+          "total_battery_used": 1524.88,
+          "efficiency_raw": 22.9,
+          "coverage_factor": 0.3448,
+          "recon_scanned": 1,
+          "recon_total": 1,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 4,
+          "RUNNER": 3,
+          "HEAVY": 3,
+          "total_cost": 1100,
+          "budget": 1100,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.011,
+        "max_tick_ms": 0.036,
+        "errors_sample": []
+      }
+    ]
+  },
+  "stress": {
+    "aggregate": {
+      "final_score": 77.66,
+      "avg_score": 85.82,
+      "min_score": 58.63
+    },
+    "scenarios": [
+      {
+        "scenario_id": "priv_01_tight_budget",
+        "scenario_name": "Private Stress 1: Tight Budget",
+        "total_score": 60.77,
+        "components": {
+          "delivery_value": 32.39,
+          "ontime_sla": 16.69,
+          "energy_efficiency": 10.32,
+          "fleet_safety": 0.0,
+          "early_bonus": 1.37
+        },
+        "stats": {
+          "spawned_orders": 165,
+          "total_orders": 165,
+          "delivered_orders": 7,
+          "ontime_orders": 6,
+          "late_orders": 1,
+          "crashed_drones": 6,
+          "nfz_violations": 0,
+          "invalid_actions": 0,
+          "useful_work": 18298.43,
+          "total_battery_used": 799.2,
+          "efficiency_raw": 22.9,
+          "coverage_factor": 0.1414,
+          "recon_scanned": 1,
+          "recon_total": 1,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 2,
+          "RUNNER": 2,
+          "HEAVY": 2,
+          "total_cost": 680,
+          "budget": 720,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.006,
+        "max_tick_ms": 0.032,
+        "errors_sample": []
+      },
+      {
+        "scenario_id": "priv_02_heavy_lift",
+        "scenario_name": "Private Stress 2: Heavy-Lift",
+        "total_score": 58.63,
+        "components": {
+          "delivery_value": 29.22,
+          "ontime_sla": 16.23,
+          "energy_efficiency": 11.24,
+          "fleet_safety": 0.0,
+          "early_bonus": 1.94
+        },
+        "stats": {
+          "spawned_orders": 170,
+          "total_orders": 170,
+          "delivered_orders": 10,
+          "ontime_orders": 10,
+          "late_orders": 0,
+          "crashed_drones": 9,
+          "nfz_violations": 0,
+          "invalid_actions": 0,
+          "useful_work": 20816.45,
+          "total_battery_used": 1335.12,
+          "efficiency_raw": 15.59,
+          "coverage_factor": 0.1961,
+          "recon_scanned": 1,
+          "recon_total": 1,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 4,
+          "RUNNER": 3,
+          "HEAVY": 2,
+          "total_cost": 950,
+          "budget": 1000,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.008,
+        "max_tick_ms": 0.038,
+        "errors_sample": []
+      },
+      {
+        "scenario_id": "priv_03_pad_drought",
+        "scenario_name": "Private Stress 3: Pad Drought",
+        "total_score": 67.71,
+        "components": {
+          "delivery_value": 29.18,
+          "ontime_sla": 16.21,
+          "energy_efficiency": 20.9,
+          "fleet_safety": 0.0,
+          "early_bonus": 1.42
+        },
+        "stats": {
+          "spawned_orders": 175,
+          "total_orders": 175,
+          "delivered_orders": 14,
+          "ontime_orders": 14,
+          "late_orders": 0,
+          "crashed_drones": 9,
+          "nfz_violations": 2,
+          "invalid_actions": 0,
+          "useful_work": 32919.4,
+          "total_battery_used": 1268.79,
+          "efficiency_raw": 25.95,
+          "coverage_factor": 0.2667,
+          "recon_scanned": 1,
+          "recon_total": 2,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 4,
+          "RUNNER": 3,
+          "HEAVY": 2,
+          "total_cost": 950,
+          "budget": 950,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.009,
+        "max_tick_ms": 0.043,
+        "errors_sample": []
+      },
+      {
+        "scenario_id": "priv_04_rotating_blackouts",
+        "scenario_name": "Private Stress 4: Rotating Blackouts",
+        "total_score": 129.02,
+        "components": {
+          "delivery_value": 67.92,
+          "ontime_sla": 35.17,
+          "energy_efficiency": 22.59,
+          "fleet_safety": 0.0,
+          "early_bonus": 3.34
+        },
+        "stats": {
+          "spawned_orders": 180,
+          "total_orders": 180,
+          "delivered_orders": 16,
+          "ontime_orders": 14,
+          "late_orders": 2,
+          "crashed_drones": 8,
+          "nfz_violations": 4,
+          "invalid_actions": 0,
+          "useful_work": 34135.53,
+          "total_battery_used": 1381.48,
+          "efficiency_raw": 24.71,
+          "coverage_factor": 0.2963,
+          "recon_scanned": 1,
+          "recon_total": 1,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 4,
+          "RUNNER": 3,
+          "HEAVY": 2,
+          "total_cost": 950,
+          "budget": 1000,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.008,
+        "max_tick_ms": 0.033,
+        "errors_sample": []
+      },
+      {
+        "scenario_id": "priv_05_archipelago_relay",
+        "scenario_name": "Private Stress 5: Archipelago Relay",
+        "total_score": 73.67,
+        "components": {
+          "delivery_value": 35.94,
+          "ontime_sla": 17.71,
+          "energy_efficiency": 18.38,
+          "fleet_safety": 0.0,
+          "early_bonus": 1.64
+        },
+        "stats": {
+          "spawned_orders": 165,
+          "total_orders": 165,
+          "delivered_orders": 14,
+          "ontime_orders": 12,
+          "late_orders": 2,
+          "crashed_drones": 9,
+          "nfz_violations": 0,
+          "invalid_actions": 0,
+          "useful_work": 27308.45,
+          "total_battery_used": 1444.91,
+          "efficiency_raw": 18.9,
+          "coverage_factor": 0.2828,
+          "recon_scanned": 1,
+          "recon_total": 2,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 3,
+          "RUNNER": 3,
+          "HEAVY": 3,
+          "total_cost": 1020,
+          "budget": 1050,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.008,
+        "max_tick_ms": 0.033,
+        "errors_sample": []
+      },
+      {
+        "scenario_id": "priv_06_multi_recon_storm_hell",
+        "scenario_name": "Private Stress 6: Multi-Recon Storm Hell",
+        "total_score": 73.57,
+        "components": {
+          "delivery_value": 35.42,
+          "ontime_sla": 18.64,
+          "energy_efficiency": 17.97,
+          "fleet_safety": 0.0,
+          "early_bonus": 1.54
+        },
+        "stats": {
+          "spawned_orders": 185,
+          "total_orders": 185,
+          "delivered_orders": 12,
+          "ontime_orders": 10,
+          "late_orders": 2,
+          "crashed_drones": 9,
+          "nfz_violations": 2,
+          "invalid_actions": 0,
+          "useful_work": 37404.5,
+          "total_battery_used": 1291.98,
+          "efficiency_raw": 28.95,
+          "coverage_factor": 0.2162,
+          "recon_scanned": 2,
+          "recon_total": 4,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 3,
+          "RUNNER": 3,
+          "HEAVY": 3,
+          "total_cost": 1020,
+          "budget": 1050,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.009,
+        "max_tick_ms": 0.048,
+        "errors_sample": []
+      },
+      {
+        "scenario_id": "priv_07_max_chaos_205",
+        "scenario_name": "Private Stress 7: Max Chaos 205",
+        "total_score": 137.36,
+        "components": {
+          "delivery_value": 68.38,
+          "ontime_sla": 37.25,
+          "energy_efficiency": 28.29,
+          "fleet_safety": 0.0,
+          "early_bonus": 3.44
+        },
+        "stats": {
+          "spawned_orders": 205,
+          "total_orders": 205,
+          "delivered_orders": 21,
+          "ontime_orders": 19,
+          "late_orders": 2,
+          "crashed_drones": 9,
+          "nfz_violations": 0,
+          "invalid_actions": 0,
+          "useful_work": 47364.62,
+          "total_battery_used": 1646.19,
+          "efficiency_raw": 28.77,
+          "coverage_factor": 0.3415,
+          "recon_scanned": 1,
+          "recon_total": 3,
+          "work_weight_floor": 2.0
+        },
+        "fleet_summary": {
+          "SCOUT": 4,
+          "RUNNER": 3,
+          "HEAVY": 2,
+          "total_cost": 950,
+          "budget": 980,
+          "custom_draft": true
+        },
+        "init_cpu_ms": 0.0,
+        "cpu_total_ms": 0.0,
+        "avg_tick_ms": 0.012,
+        "max_tick_ms": 0.044,
+        "errors_sample": []
+      }
+    ]
+  },
+  "projected_code_composite_1000": 88.21
+}
