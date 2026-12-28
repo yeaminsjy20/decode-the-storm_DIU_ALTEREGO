@@ -1249,58 +1249,70 @@ class SkyFleetController:
         est_total_val: float,
         is_endgame: bool,
         strict_reserve: bool = True,
+        nfz_all: Optional[List[Dict[str, Any]]] = None,
+        avail_by_hub: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        pad_slack_by_hub: Optional[Dict[str, int]] = None,
+        lam_chg: float = 0.45,
+        use_rate_mode: bool = False,
+        est_total_orders: int = 160,
     ) -> Optional[Dict[str, Any]]:
         n = len(orders_list)
         if n == 0:
             return None
 
-        if n <= 4:
-            perms: List[Tuple[Dict[str, Any], ...]] = list(itertools.permutations(orders_list))
-        else:
-            perms = [
-                tuple(sorted(orders_list, key=lambda o: (o["deadline_tick"], distance(start_x, start_y, o["x"], o["y"])))),
-                tuple(sorted(orders_list, key=lambda o: distance(start_x, start_y, o["x"], o["y"]))),
-            ]
-
-        best_eval: Optional[Dict[str, Any]] = None
-        best_metric = -1e18
-
-        for perm in perms:
+        # Pre-check if any order dropoff is completely blocked by NFZs
+        def _seq_eval(seq: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
             cx, cy = start_x, start_y
             cur_t = start_tick
             cur_bat = start_bat
-            rem_w = sum(float(o["weight"]) for o in perm)
-            total_pts = 0.0
-            feasible = True
+            rem_w = sum(float(o["weight"]) for o in seq)
+            total_dv = 0.0
+            total_dw = 0.0
             ontime_cnt = 0
-
             use_cons = strict_reserve and (math.hypot(wind_vx, wind_vy) >= 28.0)
-            for o in perm:
+            denom_val = max(3500.0, est_total_val)
+
+            for o in seq:
                 lt, lb = self._estimate_leg(
                     d_class, cx, cy, o["x"], o["y"], rem_w,
                     wind_vx, wind_vy, storms, nfzs, stop_rim=DELIVERY_RIM, conservative=use_cons,
                 )
                 deliv_t = cur_t + lt
                 if deliv_t > int(o["expire_tick"]) or deliv_t >= self.max_ticks:
-                    feasible = False
-                    break
+                    return None
+                # Pre-check NFZ dropoff window at estimated delivery tick
+                if nfz_all:
+                    act_at_t = [
+                        z for z in nfz_all
+                        if int(z.get("start_tick", 0)) <= deliv_t <= int(z.get("end_tick", 9999))
+                    ]
+                    if act_at_t and self._safe_delivery_point(cx, cy, o["x"], o["y"], act_at_t) is None:
+                        return None
                 cur_bat -= (lb + 0.4)
                 if cur_bat < 0.0:
-                    feasible = False
-                    break
-                pts = self._order_marginal_value(o, load_tick, deliv_t, est_total_val)
-                if pts <= 0.0:
-                    feasible = False
-                    break
-                total_pts += pts
+                    return None
+                pw_o = PRIORITY_WEIGHTS.get(o["priority"], 1.0)
+                base_val = float(o["base_reward"]) * pw_o
+                fresh = _freshness_at(o, load_tick, deliv_t)
+                fresh_val = base_val * fresh
                 if deliv_t <= int(o["deadline_tick"]):
+                    dv = (450.0 + 250.0) * (fresh_val / denom_val)
+                    if o["priority"] in ("CRITICAL", "URGENT"):
+                        span = max(1, int(o["deadline_tick"]) - int(o.get("spawn_tick") or 0))
+                        slack = max(0.0, min(1.0, (int(o["deadline_tick"]) - deliv_t) / span))
+                        dv += 60.0 * (fresh_val * slack / denom_val)
                     ontime_cnt += 1
+                else:
+                    dv = 225.0 * (fresh_val / denom_val)
+                total_dv += dv
+                oh = self.hubs.get(o.get("origin_hub_id", o["hub_id"]))
+                if oh:
+                    total_dw += (float(o["weight"]) + WORK_WEIGHT_FLOOR) * distance(
+                        oh["x"], oh["y"], o["x"], o["y"]
+                    )
                 cx, cy = _point_to_rim(cx, cy, o["x"], o["y"], DELIVERY_RIM)
                 rem_w = max(0.0, rem_w - float(o["weight"]))
                 cur_t = deliv_t + 1
-
-            if not feasible:
-                continue
 
             rem_ticks_after = max(0, self.max_ticks - 1 - cur_t)
             ret_cons = strict_reserve and (math.hypot(wind_vx, wind_vy) >= 32.0)
@@ -1325,29 +1337,184 @@ class SkyFleetController:
             can_endgame_survive = is_endgame and (rem_ticks_after <= 20) and (cur_bat >= 1.50 * rem_ticks_after + 4.5)
 
             if not can_return and not can_endgame_survive:
-                continue
+                return None
 
-            total_ticks = max(1, (cur_t - start_tick) + (0 if can_endgame_survive and not can_return else int(0.55 * ret_t)))
-            bat_used = (start_bat - cur_bat) + (0.0 if can_endgame_survive and not can_return else ret_b)
+            trip_ticks = max(1, cur_t - start_tick)
+            eff_ret_t = 0 if (can_endgame_survive and not can_return) else int(0.55 * ret_t)
+            total_ticks = max(1, trip_ticks + eff_ret_t)
+            bat_used = (start_bat - cur_bat) + (0.0 if (can_endgame_survive and not can_return) else ret_b)
 
-            # Opportunity-cost net value: naturally rewards profitable 2-4 order batches!
-            opp_rate = 0.19 if d_class == "SCOUT" else (0.17 if d_class == "RUNNER" else 0.14)
-            metric = total_pts - opp_rate * total_ticks - 0.025 * bat_used
-            if metric > best_metric:
-                best_metric = metric
-                best_eval = {
-                    "order_ids": [o["id"] for o in perm],
-                    "points": total_pts,
-                    "metric": metric,
-                    "total_ticks": total_ticks,
-                    "bat_used": bat_used,
-                    "end_bat": cur_bat,
-                    "ret_bat": ret_b,
-                    "ret_hub": ret_hid,
-                    "ontime_cnt": ontime_cnt,
-                    "finish_tick": cur_t,
-                }
+            # Exact finite-difference efficiency score delta matching skyfleet/scoring.py
+            w0 = max(self.est_useful_work, 45000.0)
+            b0 = max(self.est_battery_used, 1200.0)
+            eff_before = w0 / (w0 + EFFICIENCY_HALF_SAT * b0)
+            eff_after = (w0 + total_dw) / (w0 + total_dw + EFFICIENCY_HALF_SAT * (b0 + max(0.0, bat_used)))
+            dE = 175.0 * (eff_after - eff_before)
+
+            # Coverage ramp bonus ONLY for on-time deliveries when below 30% of estimated total orders
+            cov_bonus = 0.0
+            if len(self.delivered_ids) < max(48, int(0.30 * est_total_orders)):
+                cov_bonus = 0.65 * ontime_cnt
+
+            # Open-path hub continuation credit: prefer tours ending at powered, open-pad, busy hubs
+            cont_bonus = 0.0
+            if ret_hid and ret_hid in hubs_by_id:
+                rh = hubs_by_id[ret_hid]
+                if rh.get("power_status") != "OUTAGE":
+                    cont_bonus += 0.20
+                if pad_slack_by_hub and pad_slack_by_hub.get(ret_hid, 0) > 0:
+                    cont_bonus += 0.15
+                if avail_by_hub and avail_by_hub.get(ret_hid):
+                    cont_bonus += min(0.45, 0.06 * len(avail_by_hub[ret_hid]))
+
+            d_score = total_dv + dE + cov_bonus
+            if d_score <= 0.0:
+                return None
+
+            if use_rate_mode:
+                chg_term = 0.0 if is_endgame else (lam_chg * max(0.0, bat_used) / CHARGE_RATE_PER_TICK)
+                metric = (d_score + cont_bonus) / max(8.0, float(total_ticks) + chg_term)
+            else:
+                opp_rate = 0.175 if d_class == "SCOUT" else (0.155 if d_class == "RUNNER" else 0.128)
+                if is_endgame:
+                    opp_rate *= 0.55
+                metric = d_score + cont_bonus - opp_rate * total_ticks - 0.015 * bat_used
+
+            return {
+                "order_ids": [o["id"] for o in seq],
+                "points": d_score,
+                "dv": total_dv,
+                "de": dE,
+                "metric": metric,
+                "total_ticks": total_ticks,
+                "trip_ticks": trip_ticks,
+                "bat_used": bat_used,
+                "end_bat": cur_bat,
+                "ret_bat": ret_b,
+                "ret_hub": ret_hid,
+                "ontime_cnt": ontime_cnt,
+                "finish_tick": cur_t,
+            }
+
+        best_eval: Optional[Dict[str, Any]] = None
+        if n <= 4:
+            for perm in itertools.permutations(orders_list):
+                ev = _seq_eval(list(perm))
+                if ev is not None and (best_eval is None or ev["metric"] > best_eval["metric"]):
+                    best_eval = ev
+        else:
+            # Multi-seed sequences for k = 5..6: heavy-first, deadline-first, nearest-neighbor + bounded 2-opt
+            def _nn_seq(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                rem = list(items)
+                out: List[Dict[str, Any]] = []
+                cx0, cy0 = start_x, start_y
+                while rem:
+                    pick = min(rem, key=lambda o: (distance(cx0, cy0, o["x"], o["y"]), int(o["deadline_tick"]), o["id"]))
+                    out.append(pick)
+                    rem.remove(pick)
+                    cx0, cy0 = float(pick["x"]), float(pick["y"])
+                return out
+
+            seeds = [
+                sorted(orders_list, key=lambda o: (-float(o["weight"]), int(o["deadline_tick"]), o["id"])),
+                sorted(orders_list, key=lambda o: (int(o["deadline_tick"]), distance(start_x, start_y, o["x"], o["y"]), o["id"])),
+                _nn_seq(orders_list),
+            ]
+            seen_s: Set[Tuple[str, ...]] = set()
+            for seq0 in seeds:
+                key0 = tuple(o["id"] for o in seq0)
+                if key0 in seen_s:
+                    continue
+                seen_s.add(key0)
+                ev0 = _seq_eval(seq0)
+                if ev0 is not None and (best_eval is None or ev0["metric"] > best_eval["metric"]):
+                    best_eval = ev0
+                # Bounded 2-opt local refinement (<= 25 swaps total)
+                cur_seq = list(seq0)
+                cur_ev = ev0
+                swaps = 0
+                for i in range(n - 1):
+                    for j in range(i + 1, n):
+                        if swaps >= 25:
+                            break
+                        swaps += 1
+                        cand_seq = cur_seq[:i] + list(reversed(cur_seq[i:j + 1])) + cur_seq[j + 1:]
+                        k_c = tuple(o["id"] for o in cand_seq)
+                        if k_c in seen_s:
+                            continue
+                        seen_s.add(k_c)
+                        ev_c = _seq_eval(cand_seq)
+                        if ev_c is not None and (cur_ev is None or ev_c["metric"] > cur_ev["metric"]):
+                            cur_ev = ev_c
+                            cur_seq = cand_seq
+                            if best_eval is None or ev_c["metric"] > best_eval["metric"]:
+                                best_eval = ev_c
         return best_eval
+
+    def _verify_tour_exact_rollout(
+        self,
+        d_class: str,
+        sx: float,
+        sy: float,
+        cur_bat: float,
+        order_objs: List[Dict[str, Any]],
+        start_tick: int,
+        hubs_by_id: Dict[str, Dict[str, Any]],
+        state: Dict[str, Any],
+        avoid_nfzs: List[Dict[str, Any]],
+    ) -> Tuple[bool, float]:
+        """Exact digital-twin pre-departure gate: simulate tour legs + exact return rollout.
+
+        Returns (is_feasible_with_cur_bat, exact_required_battery).
+        """
+        if not order_objs:
+            return True, 0.0
+        spec = DRONE_SPECS[d_class]
+        max_spd = float(spec["max_speed"])
+        base_dr = float(spec["base_drain"])
+        rem_w = sum(float(o["weight"]) for o in order_objs)
+        cx, cy = sx, sy
+        t_cur = start_tick
+        total_dr = 0.0
+        use_tl = (self._tl_tick == int(state["tick"]) and bool(self._wind_tl) and bool(self._storms_tl))
+        tl_len = len(self._wind_tl) if use_tl else 0
+        st_len = len(self._storms_tl) if use_tl else 0
+
+        for o in order_objs:
+            ox, oy = float(o["x"]), float(o["y"])
+            gx, gy = _point_to_rim(cx, cy, ox, oy, DELIVERY_RIM)
+            steps = 0
+            while distance(cx, cy, ox, oy) > DELIVERY_RADIUS - 0.5 and steps < 28:
+                off = max(0, t_cur - self._tl_tick) if use_tl else 0
+                wx_k, wy_k = self._wind_tl[min(off, tl_len - 1)] if use_tl else (float(state["wind"]["vx"]), float(state["wind"]["vy"]))
+                st_k = self._storms_tl[min(off, st_len - 1)] if use_tl else state.get("storms", [])
+                tx_k, ty_k = _wind_compensated_target(cx, cy, gx, gy, max_spd, wx_k, wy_k, st_k, avoid_nfzs)
+                nx_k, ny_k, dr_k, st_h, _ = _simulate_move_step(
+                    cx, cy, tx_k, ty_k, max_spd, base_dr, rem_w, wx_k, wy_k, st_k, avoid_nfzs
+                )
+                total_dr += dr_k + (0.28 if st_h else 0.05)
+                cx, cy = nx_k, ny_k
+                t_cur += 1
+                steps += 1
+                if t_cur >= self.max_ticks:
+                    break
+            # Airborne delivery drain (unless docked)
+            if not any(distance(cx, cy, h["x"], h["y"]) <= HUB_DOCK_RADIUS for h in hubs_by_id.values()):
+                off = max(0, t_cur - self._tl_tick) if use_tl else 0
+                st_k = self._storms_tl[min(off, st_len - 1)] if use_tl else state.get("storms", [])
+                total_dr += 0.3 * (STORM_BATTERY_MULT if in_storm(cx, cy, st_k) else 1.0)
+            rem_w = max(0.0, rem_w - float(o["weight"]))
+            t_cur += 1
+
+        # Exact return rollout from final delivery point with 0 payload
+        off_end = max(0, t_cur - self._tl_tick) if use_tl else 0
+        st_end = self._storms_tl[min(off_end, st_len - 1)] if use_tl else state.get("storms", [])
+        _, _, ret_b = self._min_exact_return(
+            d_class, cx, cy, 0.0, hubs_by_id, t_cur, state, st_end, avoid_nfzs
+        )
+        margin = self._return_safety_margin(d_class, state, st_end)
+        req_bat = total_dr + ret_b + margin
+        return (cur_bat >= req_bat), req_bat
 
     # ------------------------------------------------------------------
     # Recon Planner
@@ -1693,6 +1860,20 @@ class SkyFleetController:
         est_total_val = max(self.seen_order_value_sum, 4800.0)
         if tick > 10 and tick < self.max_ticks - 20:
             est_total_val = max(est_total_val, self.seen_order_value_sum * (self.max_ticks / max(20.0, float(tick) + 15.0)))
+        # Keep est_total_val grounded on seen orders (add gentle hidden buffer so recon maps stay calibrated)
+        avg_ord_val = self.seen_order_value_sum / max(1, len(self.seen_order_ids)) if self.seen_order_ids else 140.0
+        unscanned_hidden = sum(
+            int(rz.get("hidden_order_count", 0))
+            for zid, rz in self.initial_recon_zones.items()
+            if zid not in self.scanned_recon_ids and tick <= int(rz["expire_tick"])
+        )
+        est_total_orders = max(len(self.seen_order_ids) + unscanned_hidden, 160)
+        nfz_all = state.get("no_fly_zones", [])
+        online_pads = sum(int(h["charge_pads"]) for h in hubs_by_id.values() if h.get("power_status") != "OUTAGE")
+        alive_drones = sum(1 for d0 in drones if not d0["crashed"])
+        pad_ratio_live = alive_drones / max(1.0, float(online_pads))
+        lam_chg = max(0.35, min(0.85, 0.25 + 0.18 * pad_ratio_live))
+        pad_slack_by_hub = {hid: int(h["charge_pads"]) for hid, h in hubs_by_id.items() if h.get("power_status") != "OUTAGE"}
 
         avail_by_hub: Dict[str, List[Dict[str, Any]]] = {hid: [] for hid in hubs_by_id}
         for o in available_orders:
@@ -1732,7 +1913,7 @@ class SkyFleetController:
         # Step 2: Same-tick UNLOAD tracking
         same_tick_unloaded_at_hub: Dict[str, List[Dict[str, Any]]] = {hid: [] for hid in hubs_by_id}
 
-        # Step 3: Reserve orders from valid existing PICKUP plans (hysteresis)
+        # Step 3: Reserve orders from valid PICKUP plans (hysteresis)
         reserved_orders: Set[str] = set()
         for d in drones:
             if d["crashed"]:
@@ -1757,7 +1938,7 @@ class SkyFleetController:
                 else:
                     self.plans.pop(did, None)
 
-        # Step 4: Global Regret-Aware Dispatch for free drones
+        # Step 4: Global Regret-Aware Dispatch for free drones (docked + airborne ready drones)
         free_drones: List[Dict[str, Any]] = []
         for d in drones:
             if d["crashed"] or d["cargo"] or d["id"] in recon_by_drone:
@@ -1773,7 +1954,7 @@ class SkyFleetController:
                     d["drone_class"], float(d["x"]), float(d["y"]), 0.0,
                     hubs_by_id, tick, state, storms, nfzs_d,
                 )
-                if float(d["battery"]) < ex_ret_b + 10.0:
+                if float(d["battery"]) < ex_ret_b + 8.0:
                     continue
             free_drones.append(d)
 
@@ -1859,14 +2040,15 @@ class SkyFleetController:
                             companions.append((d_pair + ang_diff * 95.0 + prio_bonus, o2))
                     companions.sort(key=lambda x: (x[0], x[1]["id"]))
 
-                    # Test singleton, top individual pairs [seed, c_k], and greedy 3-4 order extensions
+                    # Multi-stop Open-VRP batch generator: k = 1..6 (HEAVY), 1..4 (RUNNER), 1..3 (SCOUT)
+                    max_k = 6 if d_class == "HEAVY" else (4 if d_class == "RUNNER" else 3)
                     test_batches: List[List[Dict[str, Any]]] = [[seed]]
                     for _, o2 in companions[:6]:
                         test_batches.append([seed, o2])
                     cur_b = [seed]
                     cur_w = float(seed["weight"])
                     for _, o2 in companions:
-                        if cur_w + float(o2["weight"]) <= max_p + 1e-6 and len(cur_b) < 4:
+                        if cur_w + float(o2["weight"]) <= max_p + 1e-6 and len(cur_b) < max_k:
                             cur_b = cur_b + [o2]
                             cur_w += float(o2["weight"])
                             if len(cur_b) >= 3:
@@ -1875,7 +2057,7 @@ class SkyFleetController:
                         cur_b2 = [seed, companions[1][1]]
                         cur_w2 = float(seed["weight"]) + float(companions[1][1]["weight"])
                         for _, o3 in companions[2:]:
-                            if cur_w2 + float(o3["weight"]) <= max_p + 1e-6 and len(cur_b2) < 4:
+                            if cur_w2 + float(o3["weight"]) <= max_p + 1e-6 and len(cur_b2) < max_k:
                                 cur_b2 = cur_b2 + [o3]
                                 cur_w2 += float(o3["weight"])
                                 test_batches.append(list(cur_b2))
@@ -1890,6 +2072,10 @@ class SkyFleetController:
                             d_class, h["x"], h["y"], tick + to_hub_t + 1, eval_bat,
                             tb, tick + to_hub_t, hubs_by_id, wx, wy, storms, nfzs_d,
                             est_total_val, is_endgame, strict_reserve=True,
+                            nfz_all=nfz_all, avail_by_hub=avail_by_hub,
+                            pad_slack_by_hub=pad_slack_by_hub, lam_chg=lam_chg,
+                            use_rate_mode=getattr(self, "_use_rate_mode", False),
+                            est_total_orders=est_total_orders,
                         )
                         charge_ticks = 0
                         if ev is None and can_charge_here and bat < float(drone["max_battery"]) - 2.0:
@@ -1897,6 +2083,10 @@ class SkyFleetController:
                                 d_class, h["x"], h["y"], tick + 1, float(drone["max_battery"]),
                                 tb, tick, hubs_by_id, wx, wy, storms, nfzs_d,
                                 est_total_val, is_endgame, strict_reserve=True,
+                                nfz_all=nfz_all, avail_by_hub=avail_by_hub,
+                                pad_slack_by_hub=pad_slack_by_hub, lam_chg=lam_chg,
+                                use_rate_mode=getattr(self, "_use_rate_mode", False),
+                                est_total_orders=est_total_orders,
                             )
                             if ev_full is not None:
                                 req_bat = min(float(drone["max_battery"]), ev_full["bat_used"] + req_margin)
@@ -1907,6 +2097,10 @@ class SkyFleetController:
                                         min(float(drone["max_battery"]), bat + charge_ticks * CHARGE_RATE_PER_TICK),
                                         tb, tick + charge_ticks, hubs_by_id, wx, wy, storms, nfzs_d,
                                         est_total_val, is_endgame, strict_reserve=True,
+                                        nfz_all=nfz_all, avail_by_hub=avail_by_hub,
+                                        pad_slack_by_hub=pad_slack_by_hub, lam_chg=lam_chg,
+                                        use_rate_mode=getattr(self, "_use_rate_mode", False),
+                                        est_total_orders=est_total_orders,
                                     )
 
                         if ev is None:
@@ -1916,28 +2110,28 @@ class SkyFleetController:
                         crit_ontime_cnt = sum(
                             1 for o in tb if o["priority"] == "CRITICAL" and ev["finish_tick"] - 1 <= int(o["deadline_tick"])
                         )
-                        heavy_bonus = (1.0 + 0.52 * heavy_cnt) * (1.0 + 0.12 * crit_ontime_cnt)
+                        heavy_bonus = (1.0 + 0.45 * heavy_cnt) * (1.0 + 0.16 * crit_ontime_cnt)
                         if d_class == "HEAVY" and heavy_cnt == 0:
                             if all(float(o["weight"]) <= 4.0 for o in tb):
                                 heavy_bonus *= 0.65
                             elif any(float(o0["weight"]) > 7.5 and o0["id"] not in cur_reserved for o0 in available_orders):
                                 heavy_bonus *= 0.80
 
-                        chg_w = 0.70 if len(tb) >= 2 else 1.30
+                        chg_w = 0.70 if len(tb) >= 2 else 1.25
                         tot_bat = ev["bat_used"] + to_hub_b
                         eff_ticks = ev["total_ticks"] + to_hub_t + charge_ticks * chg_w + 1
-                        need_cov = len(self.delivered_ids) < max(48, int(0.32 * max(len(self.seen_order_ids), 160)))
-                        opp_rate = 0.175 if d_class == "SCOUT" else (0.155 if d_class == "RUNNER" else 0.128)
-                        if need_cov and tick >= 120:
-                            opp_rate *= 0.65
-                        score = (ev["points"] * heavy_bonus) - opp_rate * eff_ticks - 0.025 * tot_bat
-                        idle_same_cls = sum(
-                            1 for d0 in free_drones
-                            if d0["drone_class"] == d_class and docked_hub(d0) is not None and float(d0["battery"]) >= 0.90 * float(d0["max_battery"])
-                        )
-                        min_cut = -0.35 if (need_cov or len(tb) >= 2 or idle_same_cls >= 3) else 0.02
-                        if score <= min_cut:
-                            continue
+                        if getattr(self, "_use_rate_mode", False):
+                            chg_term = 0.0 if is_endgame else (lam_chg * max(0.0, tot_bat) / CHARGE_RATE_PER_TICK)
+                            score = (ev["points"] * heavy_bonus) / max(8.0, float(eff_ticks) + chg_term)
+                            if score <= 0.0:
+                                continue
+                        else:
+                            opp_rate = 0.175 if d_class == "SCOUT" else (0.155 if d_class == "RUNNER" else 0.128)
+                            if is_endgame:
+                                opp_rate *= 0.55
+                            score = (ev["points"] * heavy_bonus) - opp_rate * eff_ticks - 0.015 * tot_bat
+                            if score <= 0.0:
+                                continue
                         cands.append(
                             {
                                 "hub_id": hid,
@@ -2406,14 +2600,40 @@ class SkyFleetController:
                             load_ids.append(oid)
                             w_acc += float(o["weight"])
                     if load_ids:
-                        for oid in load_ids:
-                            claimed_loads.add(oid)
-                        self.plans[did] = {"mode": "DELIVER", "order_ids": load_ids, "created_tick": tick}
-                        actions.append({
-                            "type": "LOAD", "drone_id": did, "hub_id": thid,
-                            "order_ids": load_ids, "debug_label": f"ld_{len(load_ids)}",
-                        })
-                        continue
+                        # Exact digital-twin pre-departure gate: verify tour + return rollout before LOAD
+                        load_objs = [orders_by_id[oid] for oid in load_ids]
+                        ok_ex, exact_req = self._verify_tour_exact_rollout(
+                            d_class, sx, sy, bat, load_objs, tick + 1, hubs_by_id, state, avoid_nfzs
+                        )
+                        if not ok_ex:
+                            # Try trimming tail stop(s) for instant splash-and-go
+                            trimmed = list(load_ids)
+                            while len(trimmed) >= 2 and not ok_ex:
+                                trimmed.pop()
+                                ok_ex, exact_req = self._verify_tour_exact_rollout(
+                                    d_class, sx, sy, bat, [orders_by_id[oid] for oid in trimmed],
+                                    tick + 1, hubs_by_id, state, avoid_nfzs,
+                                )
+                            if ok_ex:
+                                load_ids = trimmed
+                            elif th.get("power_status") != "OUTAGE" and bat < max_bat - 1.0:
+                                need_t = max(1, math.ceil((min(max_bat, exact_req) - bat) / CHARGE_RATE_PER_TICK))
+                                self._reserve_pad_slots(pad_calendar, thid, 0, need_t)
+                                charge_reqs_at_hub[thid] += 1
+                                actions.append({"type": "CHARGE", "drone_id": did, "hub_id": thid, "debug_label": "gate_chg"})
+                                continue
+                            else:
+                                self.plans.pop(did, None)
+                                load_ids = []
+                        if load_ids:
+                            for oid in load_ids:
+                                claimed_loads.add(oid)
+                            self.plans[did] = {"mode": "DELIVER", "order_ids": load_ids, "created_tick": tick}
+                            actions.append({
+                                "type": "LOAD", "drone_id": did, "hub_id": thid,
+                                "order_ids": load_ids, "debug_label": f"ld_{len(load_ids)}",
+                            })
+                            continue
                     else:
                         self.plans.pop(did, None)
                 else:
