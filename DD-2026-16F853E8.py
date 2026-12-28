@@ -1958,7 +1958,7 @@ class SkyFleetController:
             else:
                 busy_frac_cls[cls_k] = 0.5
         end_opp_taper = max(0.45, min(1.0, (self.max_ticks - 1 - tick) / 35.0))
-        self._class_opp_scale = {c_k: (0.55 + 0.45 * busy_frac_cls[c_k]) * end_opp_taper for c_k in busy_frac_cls}
+        self._class_opp_scale = {c_k: 0.85 * (0.55 + 0.45 * busy_frac_cls[c_k]) * end_opp_taper for c_k in busy_frac_cls}
 
         avail_by_hub: Dict[str, List[Dict[str, Any]]] = {hid: [] for hid in hubs_by_id}
         for o in available_orders:
@@ -2215,7 +2215,7 @@ class SkyFleetController:
                                 continue
                         else:
                             opp_rate = (0.175 if d_class == "SCOUT" else (0.155 if d_class == "RUNNER" else 0.128)) * self._class_opp_scale.get(d_class, 1.0)
-                            score = (ev["points"] * heavy_bonus) - opp_rate * eff_ticks - 0.015 * tot_bat - 0.075 * to_hub_b
+                            score = (ev["points"] * heavy_bonus) - opp_rate * eff_ticks - 0.015 * tot_bat - 0.020 * to_hub_b
                             if score <= 0.0:
                                 continue
                         cands.append(
