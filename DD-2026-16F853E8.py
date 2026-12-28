@@ -2063,6 +2063,8 @@ class SkyFleetController:
                 if dh is not None and dh["id"] == hid:
                     to_hub_t, to_hub_b = 0, 0.0
                 else:
+                    if dh is not None and not any(o0["priority"] in ("CRITICAL", "URGENT") for o0 in h_orders):
+                        continue
                     to_hub_t, to_hub_b = self._estimate_leg(
                         d_class, drone["x"], drone["y"], h["x"], h["y"], 0.0,
                         wx, wy, storms, nfzs_d, stop_rim=HUB_RIM, conservative=True,
@@ -2213,7 +2215,7 @@ class SkyFleetController:
                                 continue
                         else:
                             opp_rate = (0.175 if d_class == "SCOUT" else (0.155 if d_class == "RUNNER" else 0.128)) * self._class_opp_scale.get(d_class, 1.0)
-                            score = (ev["points"] * heavy_bonus) - opp_rate * eff_ticks - 0.015 * tot_bat
+                            score = (ev["points"] * heavy_bonus) - opp_rate * eff_ticks - 0.015 * tot_bat - 0.075 * to_hub_b
                             if score <= 0.0:
                                 continue
                         cands.append(
@@ -2227,33 +2229,7 @@ class SkyFleetController:
                             }
                         )
 
-            # First-class bulk relay candidate for docked HEAVY/RUNNER drones
-            if dh is not None and d_class in ("HEAVY", "RUNNER") and bat >= 0.55 * float(drone["max_battery"]):
-                rly = self._find_relay_batch(
-                    drone, dh["id"], avail_by_hub.get(dh["id"], []), cur_reserved,
-                    state, hubs_by_id, wx, wy, storms, nfzs_d,
-                )
-                if rly is not None and len(rly["order_ids"]) >= 2:
-                    est_rly_pts = 0.0
-                    for oid_r in rly["order_ids"]:
-                        o_r = orders_by_id.get(oid_r)
-                        if o_r:
-                            pw_r = PRIORITY_WEIGHTS.get(o_r["priority"], 1.0)
-                            est_rly_pts += 0.35 * (450.0 + 250.0) * (float(o_r["base_reward"]) * pw_r / max(3500.0, est_total_val))
-                    opp_r = 0.155 if d_class == "RUNNER" else 0.128
-                    rly_sc = est_rly_pts - opp_r * (rly["shuttle_t"] + 2)
-                    if rly_sc > 0.1:
-                        cands.append(
-                            {
-                                "hub_id": dh["id"],
-                                "order_ids": list(rly["order_ids"]),
-                                "score": rly_sc,
-                                "points": est_rly_pts,
-                                "charge_ticks": 0,
-                                "req_bat": rly["shuttle_b"] + 10.0,
-                                "relay_target": rly["target_hub"],
-                            }
-                        )
+            # Wave 1: Disable zero-work relay shuttles (matches all top-4 bots: 0 relay unloads)
 
             cands.sort(key=lambda c: (-c["score"], c["hub_id"], c["order_ids"][0]))
             return cands
@@ -2808,8 +2784,8 @@ class SkyFleetController:
                     else:
                         self.plans.pop(did, None)
 
-            # ---- E. RELAY SHUTTLE OPPORTUNITY ----
-            if dh is not None and bat >= 0.58 * max_bat:
+            # ---- E. RELAY SHUTTLE OPPORTUNITY (disabled in Wave 1: 0 extra useful_work) ----
+            if False and dh is not None and bat >= 0.58 * max_bat:
                 rly = self._find_relay_batch(
                     d, dh["id"], avail_by_hub[dh["id"]], reserved_orders | claimed_loads,
                     state, hubs_by_id, wx, wy, storms, avoid_nfzs,
@@ -2868,8 +2844,8 @@ class SkyFleetController:
                             self._reserve_pad_slots(pad_calendar, alt_hid, lt_a, max(1, math.ceil((max_bat - max(0.0, bat - lb)) / CHARGE_RATE_PER_TICK)))
                             emit_shielded_move(tx, ty, snx, sny, sdr, f"div_{alt_hid}")
                             continue
-                # Proactive Repositioning: if well-charged and idle here, fly to a busy hub with compatible orders!
-                if bat >= 0.72 * max_bat and tick < self.max_ticks - 18:
+                # Proactive Repositioning disabled in Wave 1 (eliminates blind empty deadheading)
+                if False and bat >= 0.72 * max_bat and tick < self.max_ticks - 18:
                     best_repo_hid: Optional[str] = None
                     best_repo_score = 0.0
                     for hid2, h2 in hubs_by_id.items():
