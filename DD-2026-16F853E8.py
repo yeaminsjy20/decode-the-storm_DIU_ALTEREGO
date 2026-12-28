@@ -1516,6 +1516,60 @@ class SkyFleetController:
         req_bat = total_dr + ret_b + margin
         return (cur_bat >= req_bat), req_bat
 
+    def _exact_endgame_hover_safe(
+        self,
+        d_class: str,
+        sx: float,
+        sy: float,
+        start_tick: int,
+        start_bat: float,
+        active_nfzs: List[Dict[str, Any]],
+        state: Dict[str, Any],
+    ) -> bool:
+        """Exact tick-by-tick survival rollout from start_tick through max_ticks - 1.
+
+        Returns True iff the drone can safely hover (stepping out of storms if helpful)
+        with >= 2.5 battery margin at every tick and 0 NFZ violations.
+        """
+        if start_tick >= self.max_ticks:
+            return start_bat >= 2.5
+        if self.max_ticks - start_tick > 36:
+            return False
+        cx, cy = sx, sy
+        bat = start_bat
+        use_tl = (self._tl_tick == int(state["tick"]) and bool(self._storms_tl))
+        st_len = len(self._storms_tl) if use_tl else 0
+        wx_len = len(self._wind_tl) if use_tl else 0
+        spec = DRONE_SPECS[d_class]
+        max_spd = float(spec["max_speed"])
+        base_dr = float(spec["base_drain"])
+
+        for tk in range(start_tick, self.max_ticks):
+            off = max(0, tk - self._tl_tick) if use_tl else 0
+            st_k = self._storms_tl[min(off, st_len - 1)] if use_tl else state.get("storms", [])
+            nfz_k = [z for z in active_nfzs if int(z.get("end_tick", 9999)) >= tk]
+            if in_nfz(cx, cy, nfz_k):
+                return False
+            in_st_k = in_storm(cx, cy, st_k)
+            if in_st_k and wx_len > 0:
+                wx_k, wy_k = self._wind_tl[min(off, wx_len - 1)]
+                # Try 1-tick step outward from nearest storm if cheaper than staying inside
+                s0 = min(st_k, key=lambda s: distance(cx, cy, s["x"], s["y"]) - float(s["radius"]))
+                ang = math.atan2(cy - float(s0["y"]), cx - float(s0["x"]))
+                gx = _clamp(cx + (max_spd + 10.0) * math.cos(ang))
+                gy = _clamp(cy + (max_spd + 10.0) * math.sin(ang))
+                tx, ty = _wind_compensated_target(cx, cy, gx, gy, max_spd, wx_k, wy_k, st_k, nfz_k)
+                nx, ny, dr_m, _, nfz_m = _simulate_move_step(cx, cy, tx, ty, max_spd, base_dr, 0.0, wx_k, wy_k, st_k, nfz_k)
+                if not nfz_m and not in_storm(nx, ny, st_k) and bat - dr_m >= 2.5 + 0.65 * (self.max_ticks - 1 - tk):
+                    bat -= dr_m
+                    cx, cy = nx, ny
+                    continue
+            hov_dr = HOVER_DRAIN * (STORM_BATTERY_MULT if in_st_k else 1.0)
+            bat -= hov_dr
+            if bat < 2.5:
+                return False
+        return True
+
     # ------------------------------------------------------------------
     # Recon Planner
     # ------------------------------------------------------------------
@@ -2321,10 +2375,18 @@ class SkyFleetController:
                             )
                             if tick + lt > int(o["expire_tick"]):
                                 dead_ids.append(oid)
+                                continue
+                            # NFZ-blocked cargo unload: if ACTIVE NFZ covers dropoff for > 4 more ticks, unload now
+                            long_act_nfzs = [
+                                z for z in active_nfzs
+                                if int(z.get("end_tick", 9999)) - tick > 4
+                            ]
+                            if long_act_nfzs and self._safe_delivery_point(sx, sy, o["x"], o["y"], long_act_nfzs) is None:
+                                dead_ids.append(oid)
                     if dead_ids:
                         actions.append({
                             "type": "UNLOAD", "drone_id": did, "hub_id": dh["id"],
-                            "order_ids": dead_ids, "debug_label": "unl_exp",
+                            "order_ids": dead_ids, "debug_label": "unl_blk",
                         })
                         continue
 
@@ -2467,8 +2529,12 @@ class SkyFleetController:
                     d_class, sim_nx, sim_ny, pw, hubs_by_id, tick + 1, state, storms_next, avoid_nfzs
                 )
                 rem_after = max(0, self.max_ticks - 2 - tick)
-                hov_rate_end = 2.60 if in_storm(sim_nx, sim_ny, storms_next) else 1.55
-                endgame_ok = is_endgame and rem_after <= 20 and (bat - sim_dr >= hov_rate_end * rem_after + 5.5)
+                endgame_ok = (
+                    is_endgame
+                    and rem_after <= 24
+                    and tick >= self.max_ticks - 34
+                    and self._exact_endgame_hover_safe(d_class, sim_nx, sim_ny, tick + 1, bat - sim_dr, active_nfzs, state)
+                )
                 min_margin = self._return_safety_margin(d_class, state, storms)
                 if bat - sim_dr < exact_ret_b + min_margin and not endgame_ok:
                     # Immediate RTB: use min_hid only if safely reachable from CURRENT (sx, sy); else exact min-drain hub from (sx, sy)!
@@ -2684,13 +2750,18 @@ class SkyFleetController:
             if dh is not None:
                 pads_here = max(1, int(dh["charge_pads"]))
                 congested_here = charge_reqs_at_hub[dh["id"]] >= pads_here
+                rem_ticks_f = max(0, self.max_ticks - 1 - tick)
+                base_dr_f = float(DRONE_SPECS[d_class]["base_drain"])
+                endgame_bat_cap = min(max_bat - 0.5, rem_ticks_f * (base_dr_f + 1.8) + 6.0) if rem_ticks_f <= 40 else (max_bat - 0.5)
+                is_warn_blk = (dh.get("power_status") == "WARNING" and (dh.get("blackout_in") is None or int(dh["blackout_in"]) <= 12))
+                target_top = (max_bat - 0.5) if is_warn_blk else endgame_bat_cap
                 need_top_charge = (
                     dh.get("power_status") != "OUTAGE"
-                    and bat < max_bat - 0.5
-                    and (not congested_here or bat < 0.82 * max_bat)
+                    and bat < target_top
+                    and (not congested_here or is_warn_blk or bat < 0.72 * max_bat)
                 )
                 if need_top_charge:
-                    self._reserve_pad_slots(pad_calendar, dh["id"], 0, max(1, math.ceil((max_bat - bat) / CHARGE_RATE_PER_TICK)))
+                    self._reserve_pad_slots(pad_calendar, dh["id"], 0, max(1, math.ceil((target_top - bat) / CHARGE_RATE_PER_TICK)))
                     charge_reqs_at_hub[dh["id"]] += 1
                     lbl = "pre_blk" if dh.get("power_status") == "WARNING" else "chg_top"
                     actions.append({"type": "CHARGE", "drone_id": did, "hub_id": dh["id"], "debug_label": lbl})
@@ -2760,6 +2831,98 @@ class SkyFleetController:
                 arr_off = math.ceil(d_to_ch / max(15.0, float(d["max_speed"])))
                 self._reserve_pad_slots(pad_calendar, ch["id"], arr_off, max(1, math.ceil((max_bat - bat) / CHARGE_RATE_PER_TICK)))
                 emit_shielded_move(tx, ty, snx, sny, sdr, f"rtb_{ch['id']}")
+
+        # Step 6: Deterministic Engine Pad-Tiebreak Auction — rescue drones that would waste tick in WAITING_PAD!
+        drones_by_id_map = {d["id"]: d for d in drones}
+        act_idx_by_did = {a["drone_id"]: i for i, a in enumerate(actions)}
+        chg_by_hub: Dict[str, List[Tuple[float, str]]] = {}
+        for a in actions:
+            if a.get("type") == "CHARGE":
+                dd = drones_by_id_map.get(a["drone_id"])
+                if dd is not None:
+                    hid_c = a["hub_id"]
+                    chg_by_hub.setdefault(hid_c, []).append((float(dd["battery"]) / max(1.0, float(dd["max_battery"])), dd["id"]))
+
+        for hid_c, reqs in chg_by_hub.items():
+            h_obj = hubs_by_id.get(hid_c)
+            if not h_obj:
+                continue
+            pads_c = max(1, int(h_obj["charge_pads"]))
+            if len(reqs) <= pads_c:
+                continue
+            reqs.sort(key=lambda x: (x[0], x[1]))
+            # Drones at index >= pads_c will NOT get a pad this tick -> rescue them!
+            for _, loser_did in reqs[pads_c:]:
+                dd = drones_by_id_map[loser_did]
+                if dd["cargo"]:
+                    continue
+                idx_a = act_idx_by_did.get(loser_did)
+                if idx_a is None:
+                    continue
+                l_cls = dd["drone_class"]
+                l_bat = float(dd["battery"])
+                l_sx, l_sy = float(dd["x"]), float(dd["y"])
+                l_avoid = self._effective_nfzs_for_speed(state, float(dd["max_speed"]))
+                # Option 1: immediate feasible delivery batch at this hub using current battery
+                rescued = False
+                if l_bat >= 26.0:
+                    hub_compat = [
+                        o for o in avail_by_hub.get(hid_c, [])
+                        if o["id"] not in claimed_loads
+                        and o["id"] not in reserved_orders
+                        and float(o["weight"]) <= float(dd["max_payload"]) + 1e-6
+                        and tick + 2 <= int(o["expire_tick"])
+                    ]
+                    hub_compat.sort(key=lambda o: (-PRIORITY_WEIGHTS.get(o["priority"], 1.0), int(o["deadline_tick"]), o["id"]))
+                    for cand_o in hub_compat[:6]:
+                        ok_ex, _ = self._verify_tour_exact_rollout(
+                            l_cls, l_sx, l_sy, l_bat, [cand_o], tick + 1, hubs_by_id, state, l_avoid
+                        )
+                        if ok_ex:
+                            claimed_loads.add(cand_o["id"])
+                            self.plans[loser_did] = {"mode": "DELIVER", "order_ids": [cand_o["id"]], "created_tick": tick}
+                            actions[idx_a] = {
+                                "type": "LOAD", "drone_id": loser_did, "hub_id": hid_c,
+                                "order_ids": [cand_o["id"]], "debug_label": "pad_ld",
+                            }
+                            rescued = True
+                            break
+                if rescued:
+                    continue
+                # Option 2: relocate to an ONLINE hub with spare pads or waiting orders
+                if l_bat >= 38.0 and tick < self.max_ticks - 22:
+                    best_alt: Optional[Tuple[float, str]] = None
+                    for hid2, h2 in hubs_by_id.items():
+                        if hid2 == hid_c or h2.get("power_status") == "OUTAGE":
+                            continue
+                        if l_avoid and self._safe_hub_point(l_sx, l_sy, h2, l_avoid) is None:
+                            continue
+                        alt_q = len(chg_by_hub.get(hid2, []))
+                        spare_p = int(h2["charge_pads"]) - alt_q
+                        wait_o = sum(
+                            1 for o in avail_by_hub.get(hid2, [])
+                            if o["id"] not in claimed_loads and o["id"] not in reserved_orders
+                            and float(o["weight"]) <= float(dd["max_payload"]) + 1e-6
+                        )
+                        if spare_p <= 0 and wait_o <= 0:
+                            continue
+                        lt2, lb2 = self._exact_return_rollout(l_cls, l_sx, l_sy, 0.0, h2, tick, state, storms, l_avoid)
+                        if l_bat < lb2 + self._return_safety_margin(l_cls, state, storms) + 6.0:
+                            continue
+                        sc2 = spare_p * 18.0 + min(wait_o, 6) * 6.0 - lt2 * 1.4
+                        if sc2 > 2.0 and (best_alt is None or sc2 > best_alt[0]):
+                            best_alt = (sc2, hid2)
+                    if best_alt is not None:
+                        ah = hubs_by_id[best_alt[1]]
+                        hpt_a = self._safe_hub_point(l_sx, l_sy, ah, l_avoid)
+                        gx_a, gy_a = hpt_a if hpt_a is not None else _point_to_rim(l_sx, l_sy, ah["x"], ah["y"], HUB_RIM)
+                        tx_a, ty_a, snx_a, sny_a, sdr_a = self._compute_safe_move(dd, gx_a, gy_a, state, active_nfzs, l_avoid, storms)
+                        if l_bat > sdr_a + 0.15:
+                            actions[idx_a] = {"type": "MOVE", "drone_id": loser_did, "x": tx_a, "y": ty_a, "debug_label": f"pad_mv_{best_alt[1]}"}
+                            rescued = True
+                if not rescued:
+                    # Stay IDLE (0 drain, doesn't pollute pad queue)
+                    actions[idx_a] = {"type": "IDLE", "drone_id": loser_did, "debug_label": "pad_idle"}
 
         return self._sanitize_actions(actions, state)
 
