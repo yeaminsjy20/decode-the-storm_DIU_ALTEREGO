@@ -237,6 +237,11 @@ class SkyFleetController:
         # Storm surge warning tracker: storm_id -> first_warn_tick
         self.storm_warn_tick: Dict[str, int] = {}
 
+        # Per-tick memoized environment timeline cache
+        self._tl_tick: int = -1
+        self._wind_tl: List[Tuple[float, float]] = []
+        self._storms_tl: List[List[Dict[str, Any]]] = []
+
         # Live score & efficiency telemetry
         self.seen_order_ids: Set[str] = set()
         self.seen_order_value_sum: float = 0.0
@@ -376,7 +381,66 @@ class SkyFleetController:
     # Exact Digital-Twin Physics & Return Rollout
     # ------------------------------------------------------------------
 
+    def _build_tick_cache(self, state: Dict[str, Any], horizon: int = 58) -> None:
+        """Precompute memoized wind and wind-coupled storm snapshots for offsets 0..horizon."""
+        tick = int(state["tick"])
+        self._tl_tick = tick
+        # Wind timeline
+        wx_cur = float(state["wind"]["vx"])
+        wy_cur = float(state["wind"]["vy"])
+        fc = state.get("wind_forecast", [])
+        fc_idx = 0
+        fc_len = len(fc)
+        wind_tl: List[Tuple[float, float]] = []
+        for off in range(horizon + 1):
+            ft = tick + off
+            while fc_idx < fc_len and int(fc[fc_idx]["tick"]) <= ft:
+                wx_cur = float(fc[fc_idx]["vx"])
+                wy_cur = float(fc[fc_idx]["vy"])
+                fc_idx += 1
+            wind_tl.append((wx_cur, wy_cur))
+        self._wind_tl = wind_tl
+
+        # Update surge warning tracker before building storm timeline
+        storms_raw = state.get("storms", [])
+        for s in storms_raw:
+            sid = s["id"]
+            st_status = s.get("surge_status", "CALM")
+            if st_status == "WARNING":
+                if sid not in self.storm_warn_tick:
+                    self.storm_warn_tick[sid] = tick
+            elif st_status == "CALM":
+                self.storm_warn_tick.pop(sid, None)
+
+        # Storm timeline with exact wall reflection and 5-tick surge ramp
+        cur_storms: List[Dict[str, Any]] = [
+            {
+                "id": s["id"],
+                "x": float(s["x"]),
+                "y": float(s["y"]),
+                "vx": float(s["vx"]),
+                "vy": float(s["vy"]),
+                "radius": float(s["radius"]),
+                "base_radius": float(s.get("base_radius", s["radius"])),
+                "surge_status": s.get("surge_status", "CALM"),
+                "target_radius": float(s.get("target_radius", s["radius"])),
+            }
+            for s in storms_raw
+        ]
+        storms_tl: List[List[Dict[str, Any]]] = [cur_storms]
+        for off in range(1, horizon + 1):
+            wx_p, wy_p = wind_tl[off - 1]
+            cur_storms = self._advance_storms_one_tick(cur_storms, wx_p, wy_p, future_tick=tick + off)
+            storms_tl.append(cur_storms)
+        self._storms_tl = storms_tl
+
     def _predict_wind(self, state: Dict[str, Any], future_tick: int) -> Tuple[float, float]:
+        if self._tl_tick == int(state["tick"]) and self._wind_tl:
+            off = future_tick - self._tl_tick
+            if 0 <= off < len(self._wind_tl):
+                return self._wind_tl[off]
+            if off >= len(self._wind_tl):
+                return self._wind_tl[-1]
         wx = float(state["wind"]["vx"])
         wy = float(state["wind"]["vy"])
         for entry in state.get("wind_forecast", []):
@@ -388,7 +452,11 @@ class SkyFleetController:
         return wx, wy
 
     def _advance_storms_one_tick(
-        self, storms: List[Dict[str, Any]], wx: float, wy: float
+        self,
+        storms: List[Dict[str, Any]],
+        wx: float,
+        wy: float,
+        future_tick: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         for s in storms:
@@ -412,10 +480,12 @@ class SkyFleetController:
                 ny = 2.0 * MAP_SIZE - ny
                 if vy > 0.0:
                     vy = -vy
-            # Conservative radius for surging/warning storms
-            rad = float(s["radius"])
-            if s.get("surge_status") in ("SURGE", "WARNING"):
-                rad = max(rad, float(s.get("target_radius", rad)))
+            # Conservative radius for surging/warning storms in safety rollouts (prevents surge underestimation crashes)
+            cur_r = float(s["radius"])
+            base_r = float(s.get("base_radius", cur_r))
+            target_r = float(s.get("target_radius", cur_r))
+            st_status = s.get("surge_status", "CALM")
+            rad = max(cur_r, target_r) if st_status in ("SURGE", "WARNING") else cur_r
             out.append({
                 "id": s["id"],
                 "x": _clamp(nx),
@@ -423,8 +493,9 @@ class SkyFleetController:
                 "vx": vx,
                 "vy": vy,
                 "radius": rad,
-                "surge_status": s.get("surge_status", "CALM"),
-                "target_radius": float(s.get("target_radius", rad)),
+                "base_radius": base_r,
+                "surge_status": st_status,
+                "target_radius": target_r,
             })
         return out
 
@@ -491,11 +562,22 @@ class SkyFleetController:
         cx, cy = sx, sy
         cur_storms = storms_init
         total_drain = 0.0
+        use_cache = (self._tl_tick == int(state["tick"]) and bool(self._wind_tl) and bool(self._storms_tl))
+        base_off = start_tick - self._tl_tick if use_cache else 0
         wx0, wy0 = self._predict_wind(state, start_tick)
         max_steps = 56 if math.hypot(wx0, wy0) >= 26.0 else 40
         for step in range(1, max_steps):
             t_k = start_tick + step - 1
-            wx, wy = self._predict_wind(state, t_k)
+            if use_cache:
+                idx_k = base_off + step - 1
+                if 0 <= idx_k < len(self._wind_tl):
+                    wx, wy = self._wind_tl[idx_k]
+                else:
+                    wx, wy = self._wind_tl[-1]
+                if step > 1 and 0 <= idx_k < len(self._storms_tl):
+                    cur_storms = self._storms_tl[idx_k]
+            else:
+                wx, wy = self._predict_wind(state, t_k)
             step_nfzs = [z for z in avoid_nfzs if int(z.get("end_tick", 9999)) >= t_k] if avoid_nfzs else []
             safe_hpt = self._safe_hub_point(cx, cy, hub, step_nfzs) if step_nfzs else None
             if safe_hpt is not None:
@@ -533,8 +615,8 @@ class SkyFleetController:
             cx, cy = nx, ny
             if distance(cx, cy, hx, hy) <= HUB_DOCK_RADIUS - 0.3:
                 return step, total_drain
-            if cur_storms:
-                cur_storms = self._advance_storms_one_tick(cur_storms, wx, wy)
+            if not use_cache and cur_storms:
+                cur_storms = self._advance_storms_one_tick(cur_storms, wx, wy, future_tick=t_k + 1)
 
         # Fallback if unreachable in max_steps ticks (e.g. upwind storm trap)
         return max_steps, total_drain + 180.0
@@ -623,7 +705,65 @@ class SkyFleetController:
         nfzs: List[Dict[str, Any]],
         nx_next: Optional[float] = None,
         ny_next: Optional[float] = None,
+        hubs_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+        max_speed: Optional[float] = None,
+        storms: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Tuple[float, float]]:
+        # 1. Hub-overlap 0.0-drain delivery check: snap inside both DELIVERY_RIM and HUB_DOCK_RADIUS
+        if hubs_by_id:
+            for h in hubs_by_id.values():
+                hx, hy = float(h["x"]), float(h["y"])
+                dh_o = distance(ox, oy, hx, hy)
+                if dh_o <= HUB_DOCK_RADIUS + DELIVERY_RIM - 1.2:
+                    if dh_o < 1e-6:
+                        cand_ov = (_clamp(ox), _clamp(oy))
+                    else:
+                        step_ov = min(DELIVERY_RIM - 0.4, dh_o * 0.5)
+                        ux_h = (hx - ox) / dh_o
+                        uy_h = (hy - oy) / dh_o
+                        cand_ov = (_clamp(ox + ux_h * step_ov), _clamp(oy + uy_h * step_ov))
+                    if (
+                        distance(cand_ov[0], cand_ov[1], ox, oy) <= DELIVERY_RIM + 1e-6
+                        and distance(cand_ov[0], cand_ov[1], hx, hy) <= HUB_DOCK_RADIUS - 0.5
+                        and not in_nfz(cand_ov[0], cand_ov[1], nfzs)
+                    ):
+                        return cand_ov
+
+        # 2. Exact wind-verified exit-rim overshoot on arrival tick when next stop is known
+        d_cur = distance(sx, sy, ox, oy)
+        if (
+            nx_next is not None
+            and ny_next is not None
+            and max_speed is not None
+            and self._wind_tl
+            and d_cur <= max_speed + DELIVERY_RIM - 1.5
+        ):
+            dn = distance(ox, oy, nx_next, ny_next)
+            if dn > 1e-6:
+                wx0, wy0 = self._wind_tl[0]
+                ux_n = (nx_next - ox) / dn
+                uy_n = (ny_next - oy) / dn
+                exit_pt = (_clamp(ox + (DELIVERY_RIM - 0.6) * ux_n), _clamp(oy + (DELIVERY_RIM - 0.6) * uy_n))
+                if (
+                    distance(exit_pt[0], exit_pt[1], ox, oy) <= DELIVERY_RIM
+                    and not in_nfz(exit_pt[0], exit_pt[1], nfzs)
+                    and (not storms or not in_storm(exit_pt[0], exit_pt[1], storms))
+                ):
+                    tx_e, ty_e = _wind_compensated_target(sx, sy, exit_pt[0], exit_pt[1], max_speed, wx0, wy0, storms or [], nfzs)
+                    nx_e, ny_e, _, st_e, nfz_e = _simulate_move_step(
+                        sx, sy, tx_e, ty_e, max_speed, 1.0, 0.0, wx0, wy0, storms or [], nfzs
+                    )
+                    if (
+                        not st_e
+                        and not nfz_e
+                        and distance(nx_e, ny_e, ox, oy) <= DELIVERY_RADIUS - 0.7
+                        and distance(nx_e, ny_e, nx_next, ny_next) + 1.5 < distance(sx, sy, nx_next, ny_next)
+                    ):
+                        # Also ensure we strictly beat standard rim point toward next stop
+                        std_pt = _point_to_rim_biased(sx, sy, ox, oy, DELIVERY_RIM, nx_next, ny_next)
+                        if distance(exit_pt[0], exit_pt[1], nx_next, ny_next) < distance(std_pt[0], std_pt[1], nx_next, ny_next) - 3.0:
+                            return exit_pt
+
         cand = _point_to_rim_biased(sx, sy, ox, oy, DELIVERY_RIM, nx_next, ny_next)
         if not in_nfz(cand[0], cand[1], nfzs):
             return cand
@@ -740,29 +880,43 @@ class SkyFleetController:
                 best_bat = b
         return best_hid, best_ticks, best_bat
 
-    def _nfz_visibility_waypoint(
+    def _visibility_waypoint(
         self,
         sx: float,
         sy: float,
         gx: float,
         gy: float,
         avoid_nfzs: List[Dict[str, Any]],
+        storms: Optional[List[Dict[str, Any]]] = None,
+        max_speed: float = 32.0,
+        allow_storm: bool = True,
     ) -> Optional[Tuple[float, float]]:
-        """Lightweight visibility-graph Dijkstra waypoint around overlapping NFZs."""
-        if not avoid_nfzs:
-            return None
-        blocking = [
+        """Joint NFZ (hard exclusion) + Storm (weighted penalty) visibility-graph Dijkstra."""
+        pred_storms: List[Dict[str, Any]] = []
+        if storms:
+            d_sg = distance(sx, sy, gx, gy)
+            mid_off = min(max(0, int(0.5 * d_sg / max(12.0, max_speed))), max(0, len(self._storms_tl) - 1)) if self._storms_tl else 0
+            pred_storms = self._storms_tl[mid_off] if self._storms_tl else storms
+
+        nfz_blocking = [
             z for z in avoid_nfzs
             if segment_intersects_circle(sx, sy, gx, gy, z["x"], z["y"], float(z["radius"]) + 6.0)
-        ]
-        if not blocking:
+        ] if avoid_nfzs else []
+        storm_blocking = [
+            s for s in pred_storms
+            if segment_intersects_circle(sx, sy, gx, gy, s["x"], s["y"], float(s["radius"]) + 4.0)
+        ] if pred_storms else []
+
+        if not nfz_blocking and not storm_blocking:
             return None
 
-        # Build compact node set: start (0), goal (1), and 8 clearance vertices around each NFZ
+        # Node budget capped at <= 48: start (0), goal (1), 8 ring pts per NFZ, 8 per blocking storm
         nodes: List[Tuple[float, float]] = [(sx, sy), (gx, gy)]
         for z in avoid_nfzs:
+            if len(nodes) >= 40:
+                break
             zx, zy = float(z["x"]), float(z["y"])
-            rad = float(z["radius"]) + 18.0
+            rad = float(z["radius"]) + 16.0
             for i in range(8):
                 ang = (2.0 * math.pi * i) / 8.0
                 px = _clamp(zx + rad * math.cos(ang), 4.0, MAP_SIZE - 4.0)
@@ -770,15 +924,36 @@ class SkyFleetController:
                 if not any(distance(px, py, z2["x"], z2["y"]) <= float(z2["radius"]) + 5.0 for z2 in avoid_nfzs):
                     nodes.append((px, py))
 
+        for s in storm_blocking:
+            if len(nodes) >= 48:
+                break
+            scx, scy = float(s["x"]), float(s["y"])
+            rad = float(s["radius"]) + 12.0
+            for i in range(8):
+                if len(nodes) >= 48:
+                    break
+                ang = (2.0 * math.pi * i) / 8.0
+                px = _clamp(scx + rad * math.cos(ang), 4.0, MAP_SIZE - 4.0)
+                py = _clamp(scy + rad * math.sin(ang), 4.0, MAP_SIZE - 4.0)
+                if not any(distance(px, py, z2["x"], z2["y"]) <= float(z2["radius"]) + 5.0 for z2 in avoid_nfzs):
+                    nodes.append((px, py))
+
         n = len(nodes)
         if n <= 2:
             return None
 
-        def seg_clear(ax: float, ay: float, bx: float, by: float) -> bool:
+        storm_edge_mult = 1.65 if allow_storm else 3.2
+
+        def seg_cost(ax: float, ay: float, bx: float, by: float) -> float:
             for z in avoid_nfzs:
                 if segment_intersects_circle(ax, ay, bx, by, z["x"], z["y"], float(z["radius"]) + 4.0):
-                    return False
-            return True
+                    return 1e18
+            w = distance(ax, ay, bx, by)
+            if pred_storms:
+                for s in pred_storms:
+                    if segment_intersects_circle(ax, ay, bx, by, s["x"], s["y"], float(s["radius"]) + 1.5):
+                        return w * storm_edge_mult
+            return w
 
         dist_arr = [1e18] * n
         parent = [-1] * n
@@ -796,13 +971,14 @@ class SkyFleetController:
                 if v == u:
                     continue
                 vx, vy = nodes[v]
-                w = distance(ux, uy, vx, vy)
-                if d_u + w >= dist_arr[v]:
+                raw_w = distance(ux, uy, vx, vy)
+                if d_u + raw_w >= dist_arr[v]:
                     continue
-                if seg_clear(ux, uy, vx, vy):
-                    dist_arr[v] = d_u + w
+                ec = seg_cost(ux, uy, vx, vy)
+                if d_u + ec < dist_arr[v]:
+                    dist_arr[v] = d_u + ec
                     parent[v] = u
-                    heapq.heappush(pq, (d_u + w, v))
+                    heapq.heappush(pq, (d_u + ec, v))
 
         if parent[1] == -1:
             return None
@@ -810,6 +986,16 @@ class SkyFleetController:
         while parent[cur] != 0 and parent[cur] != -1:
             cur = parent[cur]
         return nodes[cur]
+
+    def _nfz_visibility_waypoint(
+        self,
+        sx: float,
+        sy: float,
+        gx: float,
+        gy: float,
+        avoid_nfzs: List[Dict[str, Any]],
+    ) -> Optional[Tuple[float, float]]:
+        return self._visibility_waypoint(sx, sy, gx, gy, avoid_nfzs, storms=None)
 
     def _compute_safe_move(
         self,
@@ -867,7 +1053,7 @@ class SkyFleetController:
         if not nfz0 and not nfz0_act and not near_nfz and not st0:
             return tx0, ty0, nx0, ny0, dr0
 
-        # 3. Multi-hop visibility waypoint if NFZs block the straight line to goal
+        # 3. NFZ-only hard-exclusion visibility waypoint (aligned with _exact_return_rollout; storms handled by 1-tick tangent+fan)
         vis_wp = self._nfz_visibility_waypoint(sx, sy, gx, gy, avoid_nfzs)
         steer_gx, steer_gy = vis_wp if vis_wp is not None else (gx, gy)
 
@@ -1490,6 +1676,7 @@ class SkyFleetController:
 
     def _decide_core(self, state: Dict[str, Any]) -> List[Dict[str, Any]]:
         self._update_telemetry(state)
+        self._build_tick_cache(state)
 
         tick = int(state["tick"])
         is_endgame = tick >= self.max_ticks - 30
@@ -1867,7 +2054,7 @@ class SkyFleetController:
                         hpt = self._safe_hub_point(sx, sy, th, avoid_nfzs)
                         gx, gy = hpt if hpt is not None else _point_to_rim(sx, sy, th["x"], th["y"], HUB_RIM)
                         tx, ty, snx, sny, sdr = self._compute_safe_move(d, gx, gy, state, active_nfzs, avoid_nfzs, storms)
-                        storms_next = self._advance_storms_one_tick(storms, wx, wy) if storms else []
+                        storms_next = self._storms_tl[1] if len(self._storms_tl) > 1 else storms
                         min_hid_r, _, ex_ret_r = self._min_exact_return(
                             d_class, snx, sny, pw, hubs_by_id, tick + 1, state, storms_next, avoid_nfzs
                         )
@@ -2052,9 +2239,15 @@ class SkyFleetController:
 
                 nx_hint = next_o["x"] if next_o else None
                 ny_hint = next_o["y"] if next_o else None
-                safe_pt = self._safe_delivery_point(sx, sy, target_o["x"], target_o["y"], avoid_nfzs, nx_hint, ny_hint)
+                safe_pt = self._safe_delivery_point(
+                    sx, sy, target_o["x"], target_o["y"], avoid_nfzs, nx_hint, ny_hint,
+                    hubs_by_id=hubs_by_id, max_speed=float(d["max_speed"]), storms=storms,
+                )
                 if safe_pt is None and next_o is not None:
-                    alt_pt = self._safe_delivery_point(sx, sy, next_o["x"], next_o["y"], avoid_nfzs)
+                    alt_pt = self._safe_delivery_point(
+                        sx, sy, next_o["x"], next_o["y"], avoid_nfzs,
+                        hubs_by_id=hubs_by_id, max_speed=float(d["max_speed"]), storms=storms,
+                    )
                     if alt_pt is not None:
                         safe_pt = alt_pt
                         target_o = next_o
@@ -2075,7 +2268,7 @@ class SkyFleetController:
                 )
 
                 # EXACT DIGITAL-TWIN RETURN CHECK FROM NEXT POSITION!
-                storms_next = self._advance_storms_one_tick(storms, wx, wy) if storms else []
+                storms_next = self._storms_tl[1] if len(self._storms_tl) > 1 else storms
                 min_hid, _, exact_ret_b = self._min_exact_return(
                     d_class, sim_nx, sim_ny, pw, hubs_by_id, tick + 1, state, storms_next, avoid_nfzs
                 )
@@ -2129,7 +2322,7 @@ class SkyFleetController:
                 tx, ty, sim_nx, sim_ny, sim_dr = self._compute_safe_move(
                     d, gx, gy, state, active_nfzs, avoid_nfzs, storms
                 )
-                storms_next = self._advance_storms_one_tick(storms, wx, wy) if storms else []
+                storms_next = self._storms_tl[1] if len(self._storms_tl) > 1 else storms
                 _, _, exact_ret_b = self._min_exact_return(
                     d_class, sim_nx, sim_ny, 0.0, hubs_by_id, tick + 1, state, storms_next, avoid_nfzs
                 )
@@ -2230,7 +2423,7 @@ class SkyFleetController:
                         tx, ty, sim_nx, sim_ny, sim_dr = self._compute_safe_move(
                             d, gx, gy, state, active_nfzs, avoid_nfzs, storms
                         )
-                        storms_next = self._advance_storms_one_tick(storms, wx, wy) if storms else []
+                        storms_next = self._storms_tl[1] if len(self._storms_tl) > 1 else storms
                         _, _, exact_ret_b = self._min_exact_return(
                             d_class, sim_nx, sim_ny, 0.0, hubs_by_id, tick + 1, state, storms_next, avoid_nfzs
                         )
